@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Bu depo hukuk yapay zekâlarıdır.** Üretilen çıktılar (belge taraması, içtihat araştırması, süre hesabı, değerlendirme, dilekçe taslağı) **hukuki bilgi veya tavsiye değildir**; yalnızca yardımcı taslaktır ve **avukat tarafından doğrulanmadan kullanılamaz.** Nihai sorumluluk avukattadır.
+
 # Hukuk Ajanları — ücretsiz 6 ajanlı Türk hukuku zinciri (Open WebUI)
 
 > ⚠️ **Hukuki tavsiye değildir.** Bu yazılımın ürettiği tüm çıktılar (tarama, içtihat, süre hesabı, değerlendirme, dilekçe taslağı) yardımcı taslaktır; **avukat tarafından doğrulanmadan kullanılamaz.** Nihai sorumluluk avukattadır.
