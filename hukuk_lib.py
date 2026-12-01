@@ -402,6 +402,157 @@ def docx_metni(raw):
     return _html.unescape(re.sub(r"<[^>]+>", "", x)).strip()
 
 
+# ---- Metin belgeleri (Av. M. Ünver talimatı 01.12.2026: yapıştırılan/metin belgeler de tam zincirden geçer)
+METIN_UZ = ("txt", "text", "md", "markdown", "csv", "tsv", "json", "xml", "log", "ini", "yaml", "yml", "srt")
+BELGE_UZ = METIN_UZ + ("rtf", "odt", "ott", "doc", "html", "htm", "xhtml", "eml", "msg", "udf", "docx", "pdf")
+
+
+def metin_coz(raw):
+    """Baytları metne çevirir: BOM (UTF-8/UTF-16/UTF-32), BOM'suz UTF-16, UTF-8, sonra Windows-1254 (Türkçe)."""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", "replace")
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", "replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    orn = raw[:4000]
+    if len(orn) >= 4 and orn.count(b"\x00") > len(orn) * 0.3:  # BOM'suz UTF-16
+        cift, tek = orn[0::2].count(b"\x00"), orn[1::2].count(b"\x00")
+        return raw.decode("utf-16-le" if tek > cift else "utf-16-be", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1254", "replace")
+
+
+def rtf_metni(raw):
+    """Basit RTF okuyucu (kütüphanesiz): kontrol sözcüklerini atar; \\'xx (ansicpg, varsayılan 1254) ve \\uN kaçışlarını çözer."""
+    s = raw.decode("latin-1")
+    m = re.search(r"\\ansicpg(\d+)", s)
+    cp = "cp" + (m.group(1) if m else "1254")
+    try:
+        "a".encode(cp)
+    except LookupError:
+        cp = "cp1254"
+    gizli = ("fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "themedata", "colorschememapping",
+             "datastore", "latentstyles", "listtable", "listoverridetable", "rsidtbl", "generator", "xmlnstbl", "mmathPr")
+    out, yigin, atla, i, n, uc_atla = [], [], False, 0, len(s), 1
+    while i < n:
+        ch = s[i]
+        if ch == "{":
+            yigin.append((atla, uc_atla)); i += 1
+            mm = re.match(r"\{\\\*?\\?([a-zA-Z]+)", s[i - 1:i + 40])
+            if s[i:i + 2] == "\\*" or (mm and mm.group(1) in gizli):
+                atla = True
+            continue
+        if ch == "}":
+            atla, uc_atla = yigin.pop() if yigin else (False, 1); i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and s[i + 1] in "\\{}":
+                if not atla:
+                    out.append(s[i + 1])
+                i += 2; continue
+            if i + 1 < n and s[i + 1] == "'":
+                if not atla:
+                    try:
+                        out.append(bytes([int(s[i + 2:i + 4], 16)]).decode(cp, "replace"))
+                    except ValueError:
+                        pass
+                i += 4; continue
+            mm = re.match(r"\\([a-zA-Z]+)(-?\d+)? ?", s[i:])
+            if mm:
+                kel, sayi = mm.group(1), mm.group(2)
+                i += len(mm.group(0))
+                if atla:
+                    continue
+                if kel in ("par", "line", "sect", "page", "row"):
+                    out.append("\n")
+                elif kel in ("tab", "cell"):
+                    out.append("\t")
+                elif kel == "uc" and sayi:
+                    uc_atla = int(sayi)
+                elif kel == "u" and sayi:
+                    k = int(sayi)
+                    out.append(chr(k + 65536 if k < 0 else k))
+                    j = 0  # \uN sonrası yedek karakter(ler)i atla
+                    while j < uc_atla and i < n:
+                        if s[i] == "\\" and i + 1 < n and s[i + 1] == "'":
+                            i += 4
+                        elif s[i] in "{}\\":
+                            break
+                        else:
+                            i += 1
+                        j += 1
+                continue
+            i += 2; continue
+        if ch in "\r\n":
+            i += 1; continue
+        if not atla:
+            out.append(ch)
+        i += 1
+    t = "".join(out)
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", t)).strip()
+
+
+def odt_metni(raw):
+    z = zipfile.ZipFile(io.BytesIO(raw))
+    x = z.read("content.xml").decode("utf-8", "replace")
+    x = re.sub(r"<text:(p|h)\b[^>]*/>", "\n", x)
+    x = re.sub(r"</text:(p|h)>", "\n", x)
+    x = re.sub(r"<text:(tab|line-break)\s*/>", lambda m: "\t" if m.group(1) == "tab" else "\n", x)
+    x = re.sub(r'<text:s(?: text:c="(\d+)")?\s*/>', lambda m: " " * int(m.group(1) or 1), x)
+    return _html.unescape(re.sub(r"<[^>]+>", "", x)).strip()
+
+
+def _ikili_metin(raw):
+    """Eski ikili Office (.doc/.msg) için yaklaşık metin çıkarımı (kütüphanesiz): UTF-16LE ve 8-bit (cp1254) metin dizileri."""
+    harf = "A-Za-z0-9ÇĞİÖŞÜçğıöşüÂâÎîÛû .,;:!?()\\[\\]/%&'\"\\-–—§°₺\t"
+    u16 = []
+    for m in re.finditer(rb"(?:[\x20-\x7e\xc0-\xff\x09\x0d][\x00]|[\x00-\xff][\x01\x02\x20])" + rb"{6,}", raw):
+        t = m.group(0).decode("utf-16-le", "ignore")
+        if re.fullmatch(f"[{harf}\r\n]+", t) and len(re.findall(r"[^\W\d_]{2,}", t)) >= 2:
+            u16.append(t)
+    b8 = []
+    for m in re.finditer(rb"[\x09\x0d\x20-\x7e\x80-\xff]{12,}", raw):
+        t = m.group(0).decode("cp1254", "ignore")
+        if len(re.findall(r"[^\W\d_]{3,}", t)) >= 3 and re.fullmatch(f"[{harf}\r\n]+", t):
+            b8.append(t)
+    sec = u16 if sum(map(len, u16)) >= sum(map(len, b8)) else b8
+    return "\n".join(x.replace("\r", "\n").strip() for x in sec).strip()
+
+
+def eml_metni(raw, ilerleme=None, log=None, litellm=None):
+    """E-posta (.eml): başlıklar + gövde (metin; yoksa HTML) + metin türündeki ekler sırayla okunur."""
+    import email
+    from email import policy
+    msj = email.message_from_bytes(raw, policy=policy.default)
+    par = [f"Konu: {msj.get('subject', '')}", f"Kimden: {msj.get('from', '')}", f"Kime: {msj.get('to', '')}", f"Tarih: {msj.get('date', '')}", ""]
+    govde = msj.get_body(preferencelist=("plain", "html"))
+    if govde is not None:
+        try:
+            icerik = govde.get_content()
+        except Exception:
+            icerik = metin_coz(govde.get_payload(decode=True) or b"")
+        par.append(temiz_html(icerik) if govde.get_content_type() == "text/html" else icerik)
+    notlar = []
+    for ek in msj.iter_attachments():
+        ad = ek.get_filename() or "ek"
+        e = uzanti(ad)
+        veri = ek.get_payload(decode=True) or b""
+        if e in BELGE_UZ and e not in ("eml", "msg"):
+            try:
+                t, _ = dosya_oku(veri, ad, ilerleme, log, litellm)
+                par.append(f"\n### E-POSTA EKİ: {ad}\n{t}")
+            except Exception as ex:
+                notlar.append(f"ek okunamadı: {ad} ({type(ex).__name__})")
+        else:
+            notlar.append(f"ek okunmadı (ayrıca yükleyin): {ad}")
+    return "\n".join(par).strip(), notlar
+
+
 GORSEL_UZ = ("jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp", "gif")
 SES_UZ = ("opus", "ogg", "oga", "mp3", "m4a", "wav", "aac", "amr", "flac", "wma", "3gp", "mpga", "mpeg")
 _GROQ_SES = ("flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "opus", "wav", "webm")
@@ -835,18 +986,25 @@ def dosya_oku(raw, ad, ilerleme=None, log=None, litellm=None):
         t, bilgi = gorsel_oku(raw, ad, ilerleme, log, litellm)
     elif e in SES_UZ and e not in ("mp4", "webm"):
         t, bilgi = ses_oku(raw, ad, ilerleme, log, litellm)
-    elif e in ("html", "htm"):
-        t = temiz_html(raw.decode("utf-8", "replace"))
+    elif e in ("html", "htm", "xhtml"):
+        t = temiz_html(metin_coz(raw))
+    elif e == "rtf" or raw[:5] == b"{\\rtf":
+        t = rtf_metni(raw)
+    elif e in ("odt", "ott"):
+        t = odt_metni(raw)
+    elif e == "eml":
+        t, nt = eml_metni(raw, ilerleme, log, litellm)
+        bilgi["notlar"] += nt
+    elif e in ("doc", "msg") or raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        t = _ikili_metin(raw)
+        bilgi["notlar"].append(f".{e or 'ikili'} eski Office biçimi yaklaşık okundu; eksik/karışık metin olabilir — mümkünse DOCX/PDF olarak kaydedip yükleyin")
+    elif e == "docx" or (raw[:2] == b"PK" and b"word/document.xml" in raw[:200000]):
+        t = docx_metni(raw)
     else:
-        t = None
-        for enc in ("utf-8", "windows-1254"):
-            try:
-                t = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                pass
-        if t is None:
-            t = raw.decode("utf-8", "replace")
+        t = metin_coz(raw)
+        if t and len(re.findall(r"[\x00-\x08\x0e-\x1f]", t[:5000])) > 50:
+            t = ""
+            bilgi["notlar"].append(f".{e or '?'} biçimi metin olarak okunamadı; PDF, DOCX veya TXT olarak yükleyin")
     if bilgi["tur"] != "metin" and not bilgi["ocr_basarisiz"] and not bilgi["ocr_atlanan"]:
         _MEDYA_CACHE[ck] = (t, bilgi)  # aynı dosya tekrar yüklenirse kota harcanmaz
     return t, bilgi

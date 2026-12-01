@@ -209,6 +209,101 @@ def test_ajan_promptlarinda_yargitay_kurali():
         assert "YARGITAY SİTESİ KURALI" in a[5] and "KOMUT KURALI" in a[5], a[0]
 
 
+BELGE_METNI = ("T.C. KONYA 3. SULH HUKUK MAHKEMESİ\nDAVACI: Ali Şahin\nDAVALI: Veli Çelik\nKONU: Kira bedelinin tespiti. "
+               "Davalı kiracı 01.01.2024 tarihinden bu yana aylık 5.000 TL kira ödemekte olup bedel emsallerin çok altındadır. "
+               "Bu nedenle kira bedelinin yeniden tespitine karar verilmesi talep olunur.")
+
+
+def _ham_dosya(mod, ad, veri):
+    """Open WebUI'nin sakladığı ham dosyayı taklit eder (data.content BOŞ; okuma bizim okuyucumuzla)."""
+    import types
+    for n in ("open_webui", "open_webui.models", "open_webui.models.files"):
+        sys.modules.setdefault(n, types.ModuleType(n))
+    import tempfile
+    yol = os.path.join(tempfile.mkdtemp(), ad)
+    open(yol, "wb").write(veri)
+    eski = getattr(sys.modules["open_webui.models.files"], "Files", None)
+    kayit = getattr(sys.modules["open_webui.models.files"], "_kayit", {})
+    kayit[ad] = yol
+    class _F:
+        @staticmethod
+        def get_file_by_id(i): return types.SimpleNamespace(path=kayit[i])
+    sys.modules["open_webui.models.files"].Files = _F
+    sys.modules["open_webui.models.files"]._kayit = kayit
+    return {"type": "file", "file": {"id": ad, "filename": ad, "data": {"content": ""}}}
+
+
+def test_talimat_ayirma():
+    mod, _ = _yukle()
+    assert mod.talimat_ayir("bunu incele:\n" + BELGE_METNI) == ("bunu incele", BELGE_METNI)
+    t, b = mod.talimat_ayir(BELGE_METNI + "\n\nBunu incele")
+    assert t == "Bunu incele" and b == BELGE_METNI
+    t, b = mod.talimat_ayir("analiz et\n" + BELGE_METNI)
+    assert t == "analiz et" and b.startswith("T.C.")
+    assert mod.talimat_ayir("bunu incele") == ("bunu incele", "")
+    uzun = BELGE_METNI * 3
+    assert mod.talimat_ayir(uzun) == ("", uzun)  # talimatsız uzun metin: tamamı belge
+    assert mod.talimat_ayir("dilekçeyi yaz") == ("dilekçeyi yaz", "")
+
+
+def test_yapistirilan_metin_bunu_incele_zinciri_calistirir():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    cikti, _ = asyncio.run(_calistir(p, mod, [{"role": "user", "content": "bunu incele:\n" + BELGE_METNI}], [], chat="m1"))
+    assert "Belge bulunamadı" not in cikti
+    assert cag == ["Tarayıcı", "Denetçi", "Uyum", "Patron"], cag
+    assert "(yapıştırılan metin)" in cikti and "Dilekçe" not in cag
+    assert 'Dilekçe için "dilekçeyi yaz" komutunu verin.' in cikti
+
+
+def test_yapistirilan_metindeki_dilekce_ifadesi_komut_sayilmaz():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    metin = BELGE_METNI + " Davacı vekili dilekçe hazırla ve Yargıtay'a bağlan şeklinde not düşmüştür."
+    asyncio.run(_calistir(p, mod, [{"role": "user", "content": "incele\n" + metin}], [], chat="m2"))
+    assert "Dilekçe" not in cag and "YargıtaySitesi" not in cag, cag
+
+
+def test_once_metin_sonra_ayri_mesajda_bunu_incele():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    m = [{"role": "user", "content": BELGE_METNI}, {"role": "assistant", "content": "(başka model yanıtı)"}, {"role": "user", "content": "bunu incele"}]
+    cikti, _ = asyncio.run(_calistir(p, mod, m, [], chat="m3-yeni"))
+    assert "Belge bulunamadı" not in cikti and "Tarayıcı" in cag and "Dilekçe" not in cag, cag
+
+
+def test_txt_cp1254_utf16_rtf_odt_docx_eml_okunur():
+    mod, cag = _yukle()
+    import io, zipfile, email.message
+    def zipli(adlar):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w")
+        for a, v in adlar.items(): z.writestr(a, v)
+        z.close(); return b.getvalue()
+    docx = zipli({"word/document.xml": '<w:document><w:body><w:p><w:r><w:t>Kiracı Şahin ödeme yapmadı</w:t></w:r></w:p></w:body></w:document>'})
+    odt = zipli({"content.xml": '<office:document-content><text:p>Kiracı Şahin ödeme yapmadı</text:p></office:document-content>'})
+    rtf = r"{\rtf1\ansi\ansicpg1254{\fonttbl{\f0 Arial;}}Kirac\'fd \'deahin \'f6deme yapmad\'fd\par}".encode("latin-1")
+    e = email.message.EmailMessage(); e["Subject"] = "İhtar"; e.set_content("Kiracı Şahin ödeme yapmadı")
+    ornek = {"a.txt": "Kiracı Şahin ödeme yapmadı".encode("cp1254"), "b.txt": "Kiracı Şahin ödeme yapmadı".encode("utf-16"),
+             "c.docx": docx, "d.odt": odt, "e.rtf": rtf, "f.eml": bytes(e), "g.md": "# Kiracı Şahin ödeme yapmadı".encode("utf-8")}
+    for ad, veri in ornek.items():
+        t, _ = mod.dosya_oku(veri, ad)
+        assert "Kiracı" in t and "Şahin" in t and "ödeme" in t, (ad, t)
+    # pipe üzerinden: data.content boş ham dosyalar okunur, zincir çalışır, dilekçe yazılmaz
+    p = mod.Pipe()
+    files = [_ham_dosya(mod, "a.txt", ("Kiracı Şahin ödeme yapmadı. " * 20).encode("cp1254")), _ham_dosya(mod, "c.docx", docx)]
+    cikti, _ = asyncio.run(_calistir(p, mod, [{"role": "user", "content": "bunu incele"}], files, chat="m4"))
+    assert "a.txt" in cikti and "c.docx" in cikti and "Belge bulunamadı" not in cikti
+    assert cag[:4] == ["Tarayıcı", "Denetçi", "Uyum", "Patron"] and "Dilekçe" not in cag
+
+
+def test_eski_doc_yaklasik_okunur():
+    mod, _ = _yukle()
+    veri = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512 + "Kiracı Şahin kira bedelini ödemedi ve ihtarname gönderildi".encode("utf-16-le") + b"\x00" * 64
+    t, bilgi = mod.dosya_oku(veri, "eski.doc")
+    assert "Şahin" in t and "ihtarname" in t, t
+    assert any("yaklaşık" in n for n in bilgi["notlar"])
+
+
 if __name__ == "__main__":
     for ad, f in list(globals().items()):
         if ad.startswith("test_"):

@@ -1,8 +1,8 @@
 """
 title: Hukuk Ekibi
 author: Kaya
-version: 3.1
-description: 6 ajanlı Türk hukuku zinciri. Belge(ler)i (bir veya birden çok; taranmış PDF, fotoğraf, ses kaydı dahil) yükle → araştırma (Tarayıcı → Denetçi → İçtihat → Uyum → Patron). Dilekçe YALNIZCA "dilekçeyi yaz" komutuyla yazılır; Yargıtay sitesine yalnızca "Yargıtay'a bağlan" komutuyla bağlanılır. Belge sınırı yok; RAM yükselirse uyarır. Ücretsiz modeller (LiteLLM).
+version: 3.2
+description: 6 ajanlı Türk hukuku zinciri. Belge(ler)i (bir veya birden çok; taranmış PDF, fotoğraf, ses kaydı, TXT/DOCX/DOC/ODT/RTF/HTML/EML dahil) yükle ya da metni yapıştır → araştırma (Tarayıcı → Denetçi → İçtihat → Uyum → Patron). Dilekçe YALNIZCA "dilekçeyi yaz" komutuyla yazılır; Yargıtay sitesine yalnızca "Yargıtay'a bağlan" komutuyla bağlanılır. Belge sınırı yok; RAM yükselirse uyarır. Ücretsiz modeller (LiteLLM).
 """
 import asyncio, base64, gc, hashlib, time as _time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +37,49 @@ def yargitay_komutu(talimat):
     """Kullanıcı bu mesajda açıkça 'Yargıtay'a bağlan' dedi mi? ('bağlanma' komut sayılmaz)."""
     t = _kucuk(talimat).replace("’", "'").replace("`", "'")
     return bool(_YARGITAY_KOMUT.search(t))
+
+
+# ---- Yapıştırılan metin: talimatı belge metninden ayır (Av. M. Ünver talimatı 01.12.2026: "bunu incele" denince metin de işlenir)
+_TALIMAT_FIIL = re.compile(
+    r"(?<![\wçğıöşü])(incele|araştır|arastir|analiz\s+et|değerlendir|degerlendir|bak|oku|özetle|ozetle|tara|kontrol\s+et|yorumla|çıkar|cikar|"
+    r"hazırla|hazirla|bul|yaz|bağlan|baglan|gözden\s+geçir|ne\s+diyor|açıkla|acikla)"
+    r"(?:ın|in|un|ün|yın|yin|ar\s+m[ıi]s[ıi]n|er\s+m[ıi]s[ıi]n|ır\s+m[ıi]s[ıi]n|ir\s+m[ıi]s[ıi]n|abil[ıi]r\s+m[ıi]s[ıi]n|ebilir\s+misin|sana)?(?![\wçğıöşü])")
+
+
+def _talimat_mi(p):
+    p = (p or "").strip()
+    return 0 < len(p) <= 400 and len(p.splitlines()) <= 4 and bool(_TALIMAT_FIIL.search(_kucuk(p)))
+
+
+def _belge_mi(t, talimatli=True):
+    t = (t or "").strip()
+    if talimatli:
+        return len(t) >= 60 and _kelime_say(t) >= 8
+    return len(t) >= 300 and _kelime_say(t) >= 40
+
+
+def talimat_ayir(mesaj):
+    """Mesajı (talimat, yapıştırılan_belge) olarak ayırır. Talimat başta veya sonda olabilir ('bunu incele:' + metin / metin + 'bunu incele').
+    Talimat bulunamazsa ve mesaj uzunsa tamamı belge sayılır. Komutlar (dilekçe, Yargıtay) YALNIZCA talimat kısmından okunur."""
+    m = (mesaj or "").strip()
+    if not m:
+        return "", ""
+    paras = [x.strip() for x in re.split(r"\n\s*\n", m) if x.strip()]
+    satir = [x for x in m.splitlines() if x.strip()]
+    adaylar = []
+    mc = re.match(r"(.{2,200}?):[ \t]*\n?(.+)$", m, re.S)
+    if mc and "\n" not in mc.group(1):
+        adaylar.append((mc.group(1), mc.group(2)))
+    if len(paras) > 1:
+        adaylar += [(paras[0], "\n\n".join(paras[1:])), (paras[-1], "\n\n".join(paras[:-1]))]
+    if len(satir) > 1:
+        adaylar += [(satir[0], "\n".join(satir[1:])), (satir[-1], "\n".join(satir[:-1]))]
+    for t, b in adaylar:
+        if _talimat_mi(t) and _belge_mi(b):
+            return t.strip().rstrip(":").strip(), b.strip()
+    if _belge_mi(m, talimatli=False):
+        return "", m
+    return m, ""
 
 
 def _ram_yuzde():
@@ -175,7 +218,7 @@ class Pipe:
             ad = f.get("filename") or (f.get("meta") or {}).get("name") or it.get("name") or "belge"
             data_icerik = ((f.get("data") or {}).get("content") or "").strip()
             ext = uzanti(ad)
-            medya = ext in ("udf", "docx", "pdf") or ext in GORSEL_UZ or ext in SES_UZ
+            medya = ext in BELGE_UZ or ext in GORSEL_UZ or ext in SES_UZ  # metin biçimleri de kendi okuyucumuzla (kodlama dayanıklı)
             kaynak = ("fid", fid) if fid and (medya or not data_icerik) else None
             isler.append([ad, kaynak, data_icerik, ext, medya])
         # sohbet mesajına doğrudan eklenmiş görseller (data:image/...;base64,...) — yalnızca SON kullanıcı mesajı
@@ -313,12 +356,19 @@ class Pipe:
             yield "⚠️ LiteLLM anahtarı bulunamadı (LITELLM_MASTER_KEY). Fonksiyon ayarlarında LITELLM_KEY doldurun."
             return
 
-        talimat = self._son_mesaj(body)
+        mesaj = self._son_mesaj(body)
+        belge, adlar, ocr_notlar, ham_ocr = await self._dosyalar(__files__, emit, body)
+        # yapıştırılan metin (dosyasız veya dosyaya ek olarak) belge sayılır; komutlar yalnızca talimat kısmından okunur
+        talimat, yapistirilan = talimat_ayir(mesaj)
+        if yapistirilan and belge and re.sub(r"\s+", " ", yapistirilan[:300]).strip() in re.sub(r"\s+", " ", belge):
+            yapistirilan = ""  # Open WebUI dosya metnini mesaja zaten eklemiş: ikinci kez sayma
+        if yapistirilan:
+            belge = (belge + "\n\n" if belge else "") + f"### YAPIŞTIRILAN METİN\n{yapistirilan}"
+            adlar = list(adlar) + ["(yapıştırılan metin)"]
         komut = dilekce_komutu(talimat)  # dilekçe YALNIZCA açık komutla
         yargitay_izin = yargitay_komutu(talimat)  # Yargıtay sitesi YALNIZCA bu mesajdaki açık "Yargıtay'a bağlan" komutuyla
         if yargitay_izin and not dilekce_komutu(talimat):
             komut = False
-        belge, adlar, ocr_notlar, ham_ocr = await self._dosyalar(__files__, emit, body)
         cid = __chat_id__ or (__metadata__ or {}).get("chat_id") or "x"
         bugun = datetime.date.today().strftime("%d.%m.%Y")
         onceki = _CACHE.get(cid) or {}
@@ -357,22 +407,36 @@ class Pipe:
         elif onceki.get("belge"):
             belge, adlar = onceki["belge"], [onceki["ad"]]
             yield f"_Önceki yüklenen belge kullanılıyor: {adlar[0]}_\n\n"
-        if not belge and len(talimat) > 800:  # belge metni doğrudan yapıştırılmış
-            belge, talimat = talimat, "Bu metni değerlendir."
-            adlar = ["(yapıştırılan metin)"]
+        if not belge:  # "bunu incele" ayrı mesajda: aynı sohbette daha önce yapıştırılmış metni kullan
+            for mm in reversed((body or {}).get("messages", [])[:-1]):
+                if mm.get("role") != "user":
+                    continue
+                c = mm.get("content")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                c = self._temiz(c or "")
+                _, yb = talimat_ayir(c)
+                if not yb and _talimat_mi(talimat) and _belge_mi(c) and not _talimat_mi(c):
+                    yb = c.strip()  # "bunu incele" bir önceki mesajdaki metni gösteriyor
+                if yb:
+                    belge, adlar = f"### YAPIŞTIRILAN METİN\n{yb}", ["(önceki mesajda yapıştırılan metin)"]
+                    _onbellek_yaz(cid, belge=belge, ad=adlar[0], hash=hashlib.sha256(belge.encode("utf-8", "ignore")).hexdigest(), arastirma=None)
+                    yield "_Önceki mesajınızda yapıştırdığınız metin kullanılıyor._\n\n"
+                    break
         if not belge and ocr_notlar:
             yield "📎 **Belge okunamadı.**\n\n" + "\n\n".join(ocr_notlar)
             return
         if not belge:
-            yield ("📎 **Belge bulunamadı.** Mesaja bir belge (PDF — taranmış olabilir, DOCX, UDF, TXT, JPG/PNG/TIFF fotoğraf, WhatsApp/ses kaydı .opus/.ogg/.mp3/.m4a/.wav) ekleyin veya metni yapıştırın; ardından kısa talimatınızı yazın "
-                   "(ör. *\"araştır\"*, *\"istinaf süresini ve gerekçeleri çıkar\"*; dilekçe için ayrıca *\"dilekçeyi yaz\"*).")
+            yield ("📎 **Belge bulunamadı.** Mesaja bir belge (PDF — taranmış olabilir, DOCX/DOC, ODT, RTF, UDF, TXT/MD/CSV/JSON, HTML, EML e-posta, JPG/PNG fotoğraf, ses kaydı .opus/.ogg/.mp3/.m4a/.wav) ekleyin "
+                   "veya belge metnini doğrudan yapıştırın (kısa bir talimatla birlikte, ör. *\"bunu incele:\"* + metin). Talimat örnekleri: "
+                   "*\"araştır\"*, *\"istinaf süresini ve gerekçeleri çıkar\"*; dilekçe için ayrıca *\"dilekçeyi yaz\"*.")
             return
         kisaltildi = v.MAX_BELGE_KARAKTER > 0 and len(belge) > v.MAX_BELGE_KARAKTER  # 0 = sınırsız (varsayılan)
         if kisaltildi:
             belge = belge[: v.MAX_BELGE_KARAKTER]
         if len(belge) > 1_500_000:
             ocr_notlar = list(ocr_notlar) + [f"⚠️ Belge(ler) çok uzun ({len(belge):,} karakter). Sınır konmadı; ancak ücretsiz modelin bağlam penceresi yetmezse zincir durabilir — o durumda belgeleri gruplar hâlinde yükleyin."]
-        talimat = talimat or "Belgeyi tara, ilgili içtihadı araştır ve yapılacakları belirt."
+        talimat = talimat or "Belgeyi incele: tara, ilgili içtihadı araştır ve yapılacakları belirt."
         dilekce_yaz = komut  # araştırma modunda dilekçe YAZILMAZ
 
         if ocr_notlar or ham_ocr:

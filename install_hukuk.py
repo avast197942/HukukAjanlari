@@ -140,7 +140,7 @@ def main():
     c.execute("delete from function where id=?", (PIPE_ID,))
     ekle("function", id=PIPE_ID, user_id=admin, name=PIPE_ADI, type="pipe", content=pipe_src,
          meta=json.dumps({"description": "Belge(ler)i yükle, \"araştır\" yaz: Tarayıcı → Denetçi → İçtihat → Uyum → Patron. Dilekçe yalnızca \"dilekçeyi yaz\" komutuyla. Belge sınırı yok. Ücretsiz modeller.",
-                          "manifest": {"title": "Hukuk Ekibi", "version": "3.1", "author": "Kaya"}}, ensure_ascii=False),
+                          "manifest": {"title": "Hukuk Ekibi", "version": "3.2", "author": "Kaya"}}, ensure_ascii=False),
          valves=None, is_active=1, is_global=0, created_at=now, updated_at=now)
 
     # 3) tek tek seçilebilir 6 ajan

@@ -22,7 +22,8 @@ import build
 import hukuk_prompts as P
 
 PIPE_ID = "hukuk_ekibi"
-ESKI_HASH = {"78cd9e824a8a5da4d7800a7e560d2e2a44f0af59e31c1e797a18e769456ce6fa"}  # v2.0 (18.11.2026 kurulumu)
+ESKI_HASH = {"78cd9e824a8a5da4d7800a7e560d2e2a44f0af59e31c1e797a18e769456ce6fa",  # v2.0 (18.11.2026 kurulumu)
+             "ea1bca871ceb6732439c1dcb2ff8a575443160b7e3dd630e665e8d532346367e"}  # v3.1 (01.12.2026 kurulumu)
 ESKI_HUKUK_AJANLARI = ("hukuk-asistani", "dilekce-yazari", "karar-ozetleyici")
 EK_KURAL = ("\n\nKOMUT KURALI (Av. Mehmet Ünver): Kullanıcı açıkça istemedikçe dilekçe veya başka bir metin YAZMA; kendi başına adım atma. "
             "Belge/resim/ses yüklenip 'araştır' denirse yalnızca araştır (varsa Yargıtay/Danıştay/AYM/BAM kararlarını künye ve linkiyle ver) ve değerlendir; "
@@ -119,7 +120,7 @@ def main():
     ok_model = all(all(x in json.loads(c.execute("select params from model where id=?", (m,)).fetchone()[0]).get("system", "")
                        for x in ("KOMUT KURALI", "YARGITAY SİTESİ KURALI")) for m, v in modeller.items() if v)
     c.close()
-    print(f"doğrulama: pipe v3.0={'TAMAM' if ok_pipe else 'HATA'} · ajan talimatları={'TAMAM' if ok_model else 'HATA'}")
+    print(f"doğrulama: pipe yeni sürüm={'TAMAM' if ok_pipe else 'HATA'} · ajan talimatları={'TAMAM' if ok_model else 'HATA'}")
     if not (ok_pipe and ok_model):
         sys.exit(f"HATA: doğrulama başarısız. Geri dönmek için Open WebUI kapalıyken: kural_uygula.py --geri \"{yedek_db}\"")
     print("Bitti. Open WebUI'de sayfayı yenileyin; değişiklik görünmezse Open WebUI'yi yeniden başlatın (README).")
