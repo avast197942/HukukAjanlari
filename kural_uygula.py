@@ -22,11 +22,13 @@ import build
 import hukuk_prompts as P
 
 PIPE_ID = "hukuk_ekibi"
-ESKI_HASH = {"78cd9e824a8a5da4d7800a7e560d2e2a44f0af59e31c1e797a18e769456ce6fa"}  # v2.0 (18–28.11.2026 kurulumu)
+ESKI_HASH = {"78cd9e824a8a5da4d7800a7e560d2e2a44f0af59e31c1e797a18e769456ce6fa"}  # v2.0 (18.11.2026 kurulumu)
 ESKI_HUKUK_AJANLARI = ("hukuk-asistani", "dilekce-yazari", "karar-ozetleyici")
 EK_KURAL = ("\n\nKOMUT KURALI (Av. Mehmet Ünver): Kullanıcı açıkça istemedikçe dilekçe veya başka bir metin YAZMA; kendi başına adım atma. "
             "Belge/resim/ses yüklenip 'araştır' denirse yalnızca araştır (varsa Yargıtay/Danıştay/AYM/BAM kararlarını künye ve linkiyle ver) ve değerlendir; "
             "en sona '" + P.DILEKCE_NOTU + "' notunu koy. Dilekçe yalnızca 'dilekçeyi yaz', 'dilekçe yaz', 'dilekçe hazırla' gibi açık komutla yazılır.")
+EK_YARGITAY = ("\n\nYARGITAY SİTESİ KURALI (Av. Mehmet Ünver): Kullanıcı açıkça \"Yargıtay'a bağlan\" demedikçe karararama.yargitay.gov.tr sitesine bağlanma; "
+               "normal rutini uygula (UYAP Emsal/bedesten, AYM, mevzuat). Yargıtay sitesi gerekli görünürse önce kullanıcıya sor: '" + P.YARGITAY_NOTU + "'")
 DOSYA_SINIR_ANAHTAR = ("rag.file.max_count", "rag.file.max_size")
 
 
@@ -93,8 +95,11 @@ def main():
         params = json.loads(v[0] or "{}")
         if m in yeni_sistem:
             params["system"] = yeni_sistem[m]
-        elif "KOMUT KURALI" not in (params.get("system") or ""):
-            params["system"] = (params.get("system") or "") + EK_KURAL
+        else:
+            if "KOMUT KURALI" not in (params.get("system") or ""):
+                params["system"] = (params.get("system") or "") + EK_KURAL
+            if "YARGITAY SİTESİ KURALI" not in params["system"]:
+                params["system"] += EK_YARGITAY
         c.execute("update model set params=?, updated_at=? where id=?", (json.dumps(params, ensure_ascii=False), now, m))
     for k in DOSYA_SINIR_ANAHTAR:
         try:
@@ -111,8 +116,8 @@ def main():
     icerik = c.execute("select content from function where id=?", (PIPE_ID,)).fetchone()[0]
     ast.parse(icerik)
     ok_pipe = sha(icerik) == sha(yeni) and "def dilekce_komutu" in icerik
-    ok_model = all("KOMUT KURALI" in json.loads(c.execute("select params from model where id=?", (m,)).fetchone()[0]).get("system", "")
-                   for m, v in modeller.items() if v)
+    ok_model = all(all(x in json.loads(c.execute("select params from model where id=?", (m,)).fetchone()[0]).get("system", "")
+                       for x in ("KOMUT KURALI", "YARGITAY SİTESİ KURALI")) for m, v in modeller.items() if v)
     c.close()
     print(f"doğrulama: pipe v3.0={'TAMAM' if ok_pipe else 'HATA'} · ajan talimatları={'TAMAM' if ok_model else 'HATA'}")
     if not (ok_pipe and ok_model):

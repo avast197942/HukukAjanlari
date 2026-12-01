@@ -33,6 +33,17 @@ def _yukle():
     mod.tum_ara = lambda *a, **k: ([dict(karar)], [])
     mod.mevzuat_madde = lambda *a, **k: {"kanun": "İş Kanunu", "madde": 18, "metin": "m", "link": "l"}
     mod.os.environ.setdefault("LITELLM_MASTER_KEY", "test-sahte")
+
+    def sahte_yargitay(sorgu, adet=5, tam_metin=True):
+        cagrilar.append("YargıtaySitesi")
+        return [dict(karar, daire="6. Hukuk Dairesi", esas="2013/13464", karar="2014/4513", tarih="08.04.2014", tur="YARGITAY_SITE",
+                     kaynak="karararama.yargitay.gov.tr", link="https://karararama.yargitay.gov.tr/ (karar id: x)")]
+    mod.gercek_yargitay_ara = mod.yargitay_ara
+    mod.yargitay_ara = sahte_yargitay
+
+    def ag_yasak(*a, **k):
+        raise AssertionError("testte gerçek ağ çağrısı yapıldı")
+    mod._http = ag_yasak
     return mod, cagrilar
 
 
@@ -117,6 +128,85 @@ def test_ajan_promptlarinda_kural():
     for a in mod.AJANLAR:
         assert "KOMUT KURALI" in a[5], a[0]
     assert "YALNIZCA kullanıcı açıkça" in mod.DILEKCE
+
+
+def test_yargitay_komut_algilama():
+    mod, _ = _yukle()
+    evet = ["Yargıtay'a bağlan", "yargitaya baglan", "YARGITAY'A BAĞLAN", "Yargıtay sitesine bağlan", "yargıtay’a da bağlan",
+            "araştır ve Yargıtay'a bağlan", "Yargıtay karar aramaya bağlan"]
+    hayir = ["araştır", "Yargıtay'a bağlanma", "yargıtaya bağlanmayın", "Yargıtay kararlarını bul", "yargıtay sitesine bağlanmasın", ""]
+    for t in evet:
+        assert mod.yargitay_komutu(t), t
+    for t in hayir:
+        assert not mod.yargitay_komutu(t), t
+
+
+def test_komutsuz_akista_yargitay_sitesi_cagrilmaz():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    cikti, _ = asyncio.run(_calistir(p, mod, [{"role": "user", "content": "bu konuyu araştır, yargıtay kararlarını bul"}], [_metin_dosya("a.txt", "metin " * 100)], chat="y1"))
+    assert "YargıtaySitesi" not in cag, cag
+    assert "Yargıtay'a bağlan\" deyin." in cikti  # kullanıcıya sorma notu
+    assert "Dilekçe" not in cag
+
+
+def test_baglanma_komut_sayilmaz():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    asyncio.run(_calistir(p, mod, [{"role": "user", "content": "araştır ama Yargıtay'a bağlanma"}], [_metin_dosya("a.txt", "metin " * 100)], chat="y2"))
+    assert "YargıtaySitesi" not in cag, cag
+
+
+def test_komutla_yargitay_sitesi_cagrilir_dilekce_yazilmaz():
+    mod, cag = _yukle()
+    p = mod.Pipe()
+    files = [_metin_dosya("a.txt", "metin " * 100)]
+    m1 = [{"role": "user", "content": "araştır"}]
+    c1, _ = asyncio.run(_calistir(p, mod, m1, files, chat="y3"))
+    assert "YargıtaySitesi" not in cag
+    cag.clear()
+    m2 = m1 + [{"role": "assistant", "content": c1}, {"role": "user", "content": "Yargıtay'a bağlan"}]
+    c2, _ = asyncio.run(_calistir(p, mod, m2, [], chat="y3"))
+    assert "YargıtaySitesi" in cag, cag
+    assert "Dilekçe" not in cag
+    assert "onayınızla bağlanıldı" in c2 and "2013/13464" in c2
+
+
+def test_yargitay_429_uyarir_cokmez():
+    mod, cag = _yukle()
+    def hiz(*a, **k):
+        cag.append("YargıtaySitesi"); raise mod.YargitayHizSiniri("429")
+    mod.yargitay_ara = hiz
+    p = mod.Pipe()
+    c, _ = asyncio.run(_calistir(p, mod, [{"role": "user", "content": "araştır, Yargıtay'a bağlan"}], [_metin_dosya("a.txt", "metin " * 100)], chat="y4"))
+    assert cag.count("YargıtaySitesi") == 1 and "Patron" in cag
+    assert "Yargıtay sitesi: 429" in c
+
+
+def test_yargitay_ara_ayristirma_ag_mock():
+    mod, _ = _yukle()
+    import json as _j
+    yanit = {"content": [{"id": "abc", "dosyaYil": 2013, "dosyaSira": 13464, "kararYil": 2014, "kararSira": 4513, "kararTarihi": "2014-04-08",
+                          "daireAdi": "6. Hukuk Dairesi", "ustKararTuruTitle": "BOZMA", "snippet": "<em>kira</em> tespiti"}], "totalElements": 1}
+    detay = {"kvtcontent": "<p>Dava kira tespiti istemine ilişkindir. Sonuç: bozulmasına karar verildi.</p>"}
+    mod._http = lambda url, *a, **k: ((_j.dumps(detay if "/karar/" in url else yanit)).encode(), "application/json")
+    r = mod.gercek_yargitay_ara("kira tespit", 3)
+    assert r[0]["esas"] == "2013/13464" and r[0]["karar"] == "2014/4513" and r[0]["tarih"] == "08.04.2014" and r[0]["daire"] == "6. Hukuk Dairesi"
+    assert "bozulmasına" in (r[0]["alinti"] + r[0]["sonuc"]) or "kira" in r[0]["alinti"]
+    import urllib.error
+    def e429(url, *a, **k):
+        raise urllib.error.HTTPError(url, 429, "Too Many", {}, None)
+    mod._http = e429
+    try:
+        mod.gercek_yargitay_ara("x"); assert False
+    except mod.YargitayHizSiniri:
+        pass
+
+
+def test_ajan_promptlarinda_yargitay_kurali():
+    mod, _ = _yukle()
+    for a in mod.AJANLAR:
+        assert "YARGITAY SİTESİ KURALI" in a[5] and "KOMUT KURALI" in a[5], a[0]
 
 
 if __name__ == "__main__":

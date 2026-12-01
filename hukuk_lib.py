@@ -237,6 +237,58 @@ def tum_ara(sorgu, mahkemeler=("yargitay",), yil_baslangic=0, adet=4, daire=""):
     return sonuc, hatalar
 
 
+# ---------------------------------------------------------------- Yargıtay Karar Arama sitesi (YALNIZCA kullanıcı onayıyla)
+# Av. M. Ünver talimatı (01.12.2026): bu kaynağa yalnızca kullanıcı o mesajda açıkça "Yargıtay'a bağlan" dediğinde bağlanılır.
+# Site yalnızca Türkiye bağlantısından yanıt verir; sık sorguda 429 (çok fazla istek) döner -> durulur, uyarı verilir.
+YARGITAY_API = "https://karararama-services.yargitay.gov.tr"
+
+
+class YargitayHizSiniri(HukukHata):
+    pass
+
+
+def _yargitay_get(yol, params=None, timeout=40):
+    url = YARGITAY_API + yol + ("?" + urllib.parse.urlencode(params) if params else "")
+    try:
+        raw, _ = _http(url, None, {"Accept": "application/json", "Origin": "https://karararama.yargitay.gov.tr",
+                                   "Referer": "https://karararama.yargitay.gov.tr/"}, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise YargitayHizSiniri("Yargıtay sitesi çok fazla istek uyarısı verdi (429); arama durduruldu, bir süre sonra tekrar deneyin")
+        raise HukukHata(f"Yargıtay sitesi HTTP {e.code}")
+    except Exception as e:
+        raise HukukHata(f"Yargıtay sitesine bağlanılamadı ({type(e).__name__}); site yalnızca Türkiye bağlantısından açılır")
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def yargitay_ara(sorgu, adet=5, tam_metin=True):
+    """karararama.yargitay.gov.tr arama servisi. Dönüş: bedesten kayıtlarıyla aynı biçimde liste. 429'da YargitayHizSiniri."""
+    d = _yargitay_get("/api/kararlar", {"searchText": sorgu, "page": 0, "size": max(1, min(int(adet), 10)), "sort": "relevance"})
+    out, tam_metin_dur = [], False
+    for k in (d.get("content") or [])[:adet]:
+        kid = str(k.get("id") or "")
+        r = {"kaynak": "karararama.yargitay.gov.tr (Yargıtay Karar Arama)", "mahkeme": "Yargıtay", "daire": k.get("daireAdi") or "",
+             "esas": f"{k.get('dosyaYil')}/{k.get('dosyaSira')}" if k.get("dosyaYil") else "",
+             "karar": f"{k.get('kararYil')}/{k.get('kararSira')}" if k.get("kararYil") else "",
+             "tarih": ".".join(reversed(str(k.get("kararTarihi") or "").split("-"))) if k.get("kararTarihi") else "",
+             "id": kid, "tur": "YARGITAY_SITE", "link": "https://karararama.yargitay.gov.tr/ (karar id: " + kid + ")",
+             "alinti": temiz_html(k.get("snippet") or "")[:650], "sonuc": k.get("ustKararTuruTitle") or ""}
+        if tam_metin and kid and not tam_metin_dur:
+            try:
+                dd = _yargitay_get("/api/kararlar/karar/" + urllib.parse.quote(kid), {"searchText": sorgu})
+                metin = temiz_html(dd.get("kvtcontent") or "")
+                if metin:
+                    r["alinti"], s2 = alinti_bul(metin, sorgu)
+                    r["sonuc"] = s2 or r["sonuc"]
+            except YargitayHizSiniri:
+                tam_metin_dur = True  # 429: kalan kararların tam metni istenmez (liste sonuçları yine döner)
+                r["sonuc"] = (r["sonuc"] + " · tam metin alınamadı (429)").strip(" ·")
+            except HukukHata:
+                pass
+        out.append(r)
+    return out
+
+
 def kunye(r):
     if r.get("tur") == "AYM":
         return f"Anayasa Mahkemesi {r['daire']}, {r['esas']}, {r['tarih']}"

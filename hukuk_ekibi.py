@@ -1,8 +1,8 @@
 """
 title: Hukuk Ekibi
 author: Kaya
-version: 3.0
-description: 6 ajanlı Türk hukuku zinciri. Belge(ler)i (bir veya birden çok; taranmış PDF, fotoğraf, ses kaydı dahil) yükle → araştırma (Tarayıcı → Denetçi → İçtihat → Uyum → Patron). Dilekçe YALNIZCA "dilekçeyi yaz" komutuyla yazılır. Belge sınırı yok; RAM yükselirse uyarır. Ücretsiz modeller (LiteLLM).
+version: 3.1
+description: 6 ajanlı Türk hukuku zinciri. Belge(ler)i (bir veya birden çok; taranmış PDF, fotoğraf, ses kaydı dahil) yükle → araştırma (Tarayıcı → Denetçi → İçtihat → Uyum → Patron). Dilekçe YALNIZCA "dilekçeyi yaz" komutuyla yazılır; Yargıtay sitesine yalnızca "Yargıtay'a bağlan" komutuyla bağlanılır. Belge sınırı yok; RAM yükselirse uyarır. Ücretsiz modeller (LiteLLM).
 """
 import asyncio, base64, gc, hashlib, time as _time
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +28,15 @@ def dilekce_komutu(talimat):
     """Kullanıcı açıkça dilekçe yazılmasını istedi mi? ('dilekçeyi yaz', 'dilekçe hazırla', 'cevap dilekçesi yaz' ...)."""
     t = _kucuk(talimat)
     return bool(_DILEKCE_KOMUT.search(t)) and not _DILEKCE_RET.search(t)
+
+
+_YARGITAY_KOMUT = re.compile(r"yarg[ıi]tay(?:'?[ae]|\s+sitesine|\s+karar\s+arama(?:ya|\s+sitesine)?)?\s+(?:de\s+|da\s+|şimdi\s+|simdi\s+|hemen\s+)*ba[ğg]lan(?!ma|may)")
+
+
+def yargitay_komutu(talimat):
+    """Kullanıcı bu mesajda açıkça 'Yargıtay'a bağlan' dedi mi? ('bağlanma' komut sayılmaz)."""
+    t = _kucuk(talimat).replace("’", "'").replace("`", "'")
+    return bool(_YARGITAY_KOMUT.search(t))
 
 
 def _ram_yuzde():
@@ -306,6 +315,9 @@ class Pipe:
 
         talimat = self._son_mesaj(body)
         komut = dilekce_komutu(talimat)  # dilekçe YALNIZCA açık komutla
+        yargitay_izin = yargitay_komutu(talimat)  # Yargıtay sitesi YALNIZCA bu mesajdaki açık "Yargıtay'a bağlan" komutuyla
+        if yargitay_izin and not dilekce_komutu(talimat):
+            komut = False
         belge, adlar, ocr_notlar, ham_ocr = await self._dosyalar(__files__, emit, body)
         cid = __chat_id__ or (__metadata__ or {}).get("chat_id") or "x"
         bugun = datetime.date.today().strftime("%d.%m.%Y")
@@ -313,7 +325,7 @@ class Pipe:
         b_hash = hashlib.sha256(belge.encode("utf-8", "ignore")).hexdigest() if belge else ""
 
         # ---- Komut akışı: aynı sohbette araştırma hazırsa zinciri TEKRAR çalıştırmadan yalnızca dilekçeyi yaz
-        if komut and (not belge or b_hash == onceki.get("hash")):
+        if komut and not yargitay_izin and (not belge or b_hash == onceki.get("hash")):
             ar = onceki.get("arastirma")
             onceki_metin = "" if ar else self._onceki_arastirma(body)
             if ar or onceki_metin:
@@ -420,7 +432,31 @@ class Pipe:
                     gorulen.add(key)
                     r["sorgu"] = s["sorgu"]
                     aday.append(r)
-            aday = aday[: v.MAX_ADAY]
+            # Yargıtay Karar Arama sitesi — YALNIZCA kullanıcının açık "Yargıtay'a bağlan" komutuyla (az sorgu; 429'da durur)
+            yargitay_bilgi = ""
+            if yargitay_izin:
+                await emit("1/6 İçtihat Araştırmacısı: Yargıtay Karar Arama sitesinde aranıyor (onayınızla)…")
+                ybul = 0
+                for s in sorgular[:2]:
+                    try:
+                        ysonuc = await asyncio.to_thread(yargitay_ara, s["sorgu"], v.KARAR_SAYISI)
+                    except YargitayHizSiniri as e:
+                        hatalar.append(f"Yargıtay sitesi: {e}")
+                        break
+                    except HukukHata as e:
+                        hatalar.append(f"Yargıtay sitesi: {e}")
+                        break
+                    denenen.append(f"{s['sorgu']} [Yargıtay sitesi]")
+                    for r in ysonuc:
+                        key = (r["daire"], r["esas"], r["karar"], r["tarih"])
+                        if key in gorulen:
+                            continue
+                        gorulen.add(key)
+                        r["sorgu"] = s["sorgu"]
+                        aday.insert(0, r)
+                        ybul += 1
+                yargitay_bilgi = f"_Yargıtay Karar Arama sitesine onayınızla bağlanıldı: {ybul} yeni aday._\n\n"
+            aday = aday[: v.MAX_ADAY + (v.KARAR_SAYISI * 2 if yargitay_izin else 0)]
             # mevzuat (doğrulanmış madde metinleri)
             mevzuat = []
             for mv in (plan.get("mevzuat") or [])[:6]:
@@ -478,6 +514,8 @@ class Pipe:
                        "\n\n".join(f"**{x['kanun']} m.{x['madde']}** — {x['link']}\n\n{x['metin'][:900]}" for x in mevzuat) + "\n</details>\n\n"
                        f"<details><summary>🔎 Elenen/değerlendirilen tüm adaylar ({len(aday)})</summary>\n\n" +
                        "\n".join(f"- K{j + 1} {kunye(r)} — {r['link']}" for j, r in enumerate(aday)) + "\n</details>\n\n")
+            if yargitay_izin:
+                bolum2 = yargitay_bilgi + bolum2
             yield bolum2
 
             # ---------------- 5) Patron
@@ -494,6 +532,8 @@ class Pipe:
                                      "kaynak_metin": "\n".join([belge, denetim, patron, mev_txt, " ".join(kunye(r) for r in aday)])})
 
             # ---------------- 6) Dilekçe Yazarı — YALNIZCA açık komutla
+            if not yargitay_izin:
+                yield f"> 🔎 {YARGITAY_NOTU}\n\n"
             if not dilekce_yaz:
                 yield f"> 📝 **Dilekçe yazılmadı** (araştırma modu). {DILEKCE_NOTU}\n\n"
             else:
